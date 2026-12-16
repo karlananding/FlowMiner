@@ -1,0 +1,167 @@
+"""Weekly trigger, model selection, report parsing, and the analysis pipeline (mocked Gemini)."""
+import json
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+
+import analyzer
+import appconfig
+import codegen
+from game_guard import GameGuard, find_blacklisted
+import seed_mock_logs
+
+
+# ------------------------------------------------------------ trigger
+@pytest.mark.parametrize("now,state,due", [
+    (datetime(2026, 12, 14, 7, 59), {}, False),                                   # Mon before 8
+    (datetime(2026, 12, 14, 8, 0), {}, True),                                     # Mon 8:00
+    (datetime(2026, 12, 16, 10, 0), {}, True),                                    # first boot Wednesday
+    (datetime(2026, 12, 16, 10, 0), {"last_weekly_analysis_week": "2026-W51"}, False),  # already done
+    (datetime(2026, 12, 16, 10, 0), {"last_weekly_analysis_week": "2026-W50"}, True),   # last week only
+    (datetime(2026, 12, 20, 23, 59), {"last_weekly_analysis_week": "2026-W51"}, False), # Sunday same week
+    (datetime(2027, 1, 4, 9, 0), {"last_weekly_analysis_week": "2026-W53"}, True),      # ISO year rollover
+])
+def test_weekly_trigger(now, state, due):
+    assert analyzer.weekly_trigger_due(now, state) is due
+
+
+def test_mark_weekly_done_writes_state():
+    key = analyzer.mark_weekly_done(datetime(2026, 12, 16, 9))
+    assert key == "2026-W51"
+    assert appconfig.load_state()["last_weekly_analysis_week"] == "2026-W51"
+    assert not analyzer.weekly_trigger_due(datetime(2026, 12, 17, 9), appconfig.load_state())
+
+
+# ------------------------------------------------------ model selection
+def test_pick_newest_pro():
+    names = ["models/gemini-2.5-pro", "models/gemini-2.5-flash", "models/gemini-3-pro-preview",
+             "models/gemini-3.1-pro-preview", "models/gemini-3.1-pro-preview-customtools",
+             "models/gemini-2.5-pro-preview-tts", "models/gemini-pro-latest", "models/text-embedding-004"]
+    assert analyzer.pick_newest_pro(names) == "gemini-3.1-pro-preview"
+
+
+def test_stable_beats_preview_of_same_version():
+    assert analyzer.pick_newest_pro(["gemini-3.1-pro-preview", "gemini-3.1-pro"]) == "gemini-3.1-pro"
+    assert analyzer.pick_newest_pro(["gemini-3.1-pro", "gemini-4-pro-preview"]) == "gemini-4-pro-preview"
+
+
+def test_select_model_fallback_and_override():
+    class Boom:
+        class models:
+            @staticmethod
+            def list():
+                raise RuntimeError("offline")
+    assert analyzer.select_model(Boom(), override="") == appconfig.DEFAULT_FALLBACK_MODEL
+    assert analyzer.select_model(Boom(), override="gemini-x-pro") == "gemini-x-pro"
+
+
+def test_select_model_skips_non_generate_models():
+    models = [SimpleNamespace(name="models/gemini-9-pro", supported_actions=["embedContent"]),
+              SimpleNamespace(name="models/gemini-3.1-pro-preview", supported_actions=["generateContent"])]
+    client = SimpleNamespace(models=SimpleNamespace(list=lambda: models))
+    assert analyzer.select_model(client, override="") == "gemini-3.1-pro-preview"
+
+
+# -------------------------------------------------------- parsing
+SAMPLE = {
+    "summary": "Two weeks of study and job search.",
+    "workflows": [
+        {"priority_rank": 2, "workflow_name": "Invoice filing", "observed_pattern": "Download -> Rename -> Move",
+         "frequency_14d": "Total 6 times (Week 1: 3, Week 2: 3)", "weekly_time_saved_mins": "15 min",
+         "automation_level": "full", "automation_rationale": "Deterministic.",
+         "recommended_tools": ["watchdog"], "implementation_summary": "Python watcher."},
+        {"priority_rank": 1, "workflow_name": "Job tracker", "observed_pattern": ["Copy", "Paste"],
+         "frequency_14d": "Total 16 times (Week 1: 8, Week 2: 8)", "weekly_time_saved_mins": 40,
+         "automation_level": "Half Automation (Human-in-the-Loop)", "automation_rationale": "Needs judgement.",
+         "recommended_tools": [{"name": "Apps Script", "cost": "Free / Local"}],
+         "implementation_summary": "Extension + Apps Script."},
+    ],
+}
+
+
+def test_extract_json_handles_fences_and_prose():
+    text = "Here you go:\n```json\n" + json.dumps(SAMPLE) + "\n```\nThanks"
+    assert analyzer.extract_json(text)["summary"] == SAMPLE["summary"]
+    assert analyzer.extract_json("blah " + json.dumps(SAMPLE) + " end")["workflows"]
+
+
+def test_normalize_report():
+    rep = analyzer.normalize_report(SAMPLE)
+    assert [w["workflow_name"] for w in rep["workflows"]] == ["Job tracker", "Invoice filing"]
+    inv = rep["workflows"][1]
+    assert inv["observed_pattern"] == ["Download", "Rename", "Move"]
+    assert inv["weekly_time_saved_mins"] == 15
+    assert inv["automation_level"] == "Full Automation"
+    assert inv["recommended_tools"] == [{"name": "watchdog"}]
+    assert set(analyzer.REPORT_FIELDS) <= set(inv)
+
+
+# ------------------------------------------------- pipeline (mocked)
+class FakeModels:
+    def __init__(self):
+        self.calls = []
+
+    def list(self):
+        return [SimpleNamespace(name="models/gemini-2.5-pro", supported_actions=["generateContent"]),
+                SimpleNamespace(name="models/gemini-3.1-pro-preview", supported_actions=["generateContent"])]
+
+    def generate_content(self, model, contents, config=None):
+        self.calls.append((model, contents, config))
+        gm = SimpleNamespace(web_search_queries=["best free invoice OCR 2026"],
+                             grounding_chunks=[SimpleNamespace(web=SimpleNamespace(uri="https://ex.com/r", title="Review"))])
+        if config is None:  # codegen call
+            return SimpleNamespace(text="```python\n# file: job_tracker.py\nprint('hi')\n```", candidates=[])
+        return SimpleNamespace(text=json.dumps(SAMPLE), candidates=[SimpleNamespace(grounding_metadata=gm)])
+
+
+def test_run_analysis_end_to_end(db):
+    now = datetime.now()
+    db.insert_many(seed_mock_logs.build(now))
+    client = SimpleNamespace(models=FakeModels())
+    path, report = analyzer.run_analysis(client=client, db=db, now=now, model_override="")
+    model, prompt, config = client.models.calls[0]
+    assert model == "gemini-3.1-pro-preview"
+    assert config.tools[0].google_search is not None
+    assert "Week 1 (Days 1-7)" in prompt and "past 30 days" in prompt.lower()
+    assert path.name == f"report_{appconfig.iso_week_key(now)}.json" and path.exists()
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["model"] == model and len(saved["workflows"]) == 2
+    assert saved["grounding_sources"][0]["uri"] == "https://ex.com/r"
+    assert analyzer.load_report()["iso_week"] == report["iso_week"]
+
+
+def test_codegen_parses_code_block():
+    client = SimpleNamespace(models=FakeModels())
+    gen = codegen.generate_code(SAMPLE["workflows"][1], model="gemini-3.1-pro-preview", client=client)
+    assert gen.language == "python" and gen.filename == "job_tracker.py" and "print('hi')" in gen.code
+
+
+def test_codegen_filename_fallback():
+    lang, name, code = codegen.parse_code_response("```powershell\nGet-Date\n```", "Invoice Filing!")
+    assert lang == "powershell" and name == "invoice_filing.ps1"
+
+
+# ------------------------------------------------------- game guard
+def test_find_blacklisted_case_insensitive():
+    assert find_blacklisted(["explorer.exe", "valorant-win64-shipping.exe"],
+                            appconfig.DEFAULT_BLACKLIST) == "valorant-win64-shipping.exe"
+    assert find_blacklisted(["explorer.exe"], appconfig.DEFAULT_BLACKLIST) is None
+
+
+def test_game_guard_pauses_and_resumes():
+    running = ["explorer.exe"]
+    changes = []
+    g = GameGuard(on_change=changes.append, blacklist_loader=lambda: ["LeagueClient.exe"],
+                  process_lister=lambda: running)
+    assert g.check_once() is None and not g.active
+    running.append("LeagueClient.exe")
+    assert g.check_once() == "LeagueClient.exe" and g.active
+    running.remove("LeagueClient.exe")
+    g.check_once()
+    assert not g.active and changes == ["LeagueClient.exe", None]
+
+
+def test_default_blacklist_file_created():
+    assert appconfig.load_blacklist() == appconfig.DEFAULT_BLACKLIST
+    assert appconfig.blacklist_path().exists()

@@ -1,0 +1,11 @@
+# Runtime
+pystray>=0.19
+Pillow>=10
+psutil>=6
+pywin32>=306
+uiautomation>=2.0.20
+comtypes>=1.4
+watchdog>=5
+google-genai>=1.20
+python-dotenv>=1.0
+PySide6>=6.7
