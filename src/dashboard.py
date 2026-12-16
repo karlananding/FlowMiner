@@ -583,6 +583,7 @@ def main() -> None:
     ap.add_argument("--auto-analyze", action="store_true", help="weekly run (records the ISO week)")
     ap.add_argument("--analyze-now", action="store_true", help="analyze the past 14 days on open")
     args = ap.parse_args()
+    appconfig.data_dir()  # creates FLOWMINER_HOME\data if it does not exist yet
     os.chdir(appconfig.home())
     app = QApplication(sys.argv)
     app.setApplicationName("FlowMiner")
