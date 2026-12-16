@@ -1,0 +1,38 @@
+# --- Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Local data (never commit activity logs, state or reports) ---
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+data/state.json
+data/config.json
+data/daemon.log
+data/*.log
+data/reports/*
+!data/reports/.gitkeep
+data/scripts/*
+!data/scripts/.gitkeep
+
+# --- Build output ---
+dist/
+build/
+*.spec
+*.exe
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

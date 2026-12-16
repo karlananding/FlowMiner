@@ -1,0 +1,303 @@
+# FlowMiner
+
+FlowMiner is an offline workflow miner for Windows. It runs in the system tray with no server, logs your OS, desktop-app and Chrome activity into a local SQLite database that keeps the last 14 days, and pauses itself while games or anti-cheat software are running. Every Monday it opens a desktop dashboard that uses the newest Gemini Pro model, with Google Search grounding, to find the workflows you repeat across both weeks and suggest how to automate them. It can also generate a starter script for any of them.
+
+This README is the single source of truth for the project. If code and README disagree, the README is wrong and must be fixed in the same commit.
+
+---
+
+## Table of contents
+
+1. [Architecture](#architecture)
+2. [Repository layout](#repository-layout)
+3. [Data flow](#data-flow)
+4. [Privacy and security rules](#privacy-and-security-rules)
+5. [Anti-cheat safety and game guard](#anti-cheat-safety-and-game-guard)
+6. [Monday 8:00 AM trigger logic](#monday-800-am-trigger-logic)
+7. [Gemini analysis](#gemini-analysis)
+8. [Dashboard](#dashboard)
+9. [Setup (development)](#setup-development)
+10. [Chrome extension installation](#chrome-extension-installation)
+11. [Build and autostart (PowerShell)](#build-and-autostart-powershell)
+12. [Testing](#testing)
+13. [Troubleshooting](#troubleshooting)
+
+---
+
+## Architecture
+
+```
+┌────────────────────────── FlowMinerDaemon.exe (tray, no windows) ──────────────────────────┐
+│                                                                                            │
+│  GameGuard (psutil, 3 s) ──► is_paused() ◄── manual "Pause / Resume Logging"               │
+│                                   │                                                        │
+│  WinEventWatcher  SetWinEventHook(FOREGROUND, OBJECT_FOCUS, OBJECT_INVOKED, out-of-context) │
+│        └─► UIA worker thread (uiautomation/comtypes): element name, control type, IsPassword│
+│  ClipboardWatcher AddClipboardFormatListener on a hidden message-only window               │
+│  FileWatcher      watchdog: Downloads / Desktop / Documents (configurable)                 │
+│  IngestServer     http://127.0.0.1:18923/event  ◄── Chrome MV3 extension                    │
+│                                   │                                                        │
+│                     sink(event) ──► privacy.sanitize_event ──► db.Database (SQLite, WAL)    │
+│                                                                                            │
+│  Scheduler (60 s): wake detection · 24 h purge/VACUUM · Monday 08:00 weekly trigger ───────┼──► FlowMinerDashboard.exe --auto-analyze
+└────────────────────────────────────────────────────────────────────────────────────────────┘
+
+FlowMinerDashboard.exe (PySide6)
+  compressor.build_digest (14 days → ~15k–45k tokens)
+  analyzer.run_analysis → client.models.list() → newest gemini-*-pro → generate_content(tools=[google_search])
+  → data/reports/report_<ISO_WEEK>.json → KPI cards, filterable table, detail panel
+  codegen.generate_code → ready-to-run Python / PowerShell / Chrome-extension script
+```
+
+| Module | Role |
+|---|---|
+| `src/daemon.py` | Tray app (`pystray`) with the menu items **Pause / Resume Logging**, **Open Dashboard**, **Analyze Now (Past 14 Days)** and **Exit**. It also starts the collectors, the HTTP server and the scheduler, and holds a single-instance mutex. |
+| `src/collectors.py` | `WinEventWatcher` (foreground and UIA), `ClipboardWatcher`, `FileWatcher`. |
+| `src/local_server.py` | Ingestion server for the Chrome extension. It binds to loopback only. |
+| `src/game_guard.py` | Process blacklist watcher that pauses all collection. |
+| `src/privacy.py` | Sensitive-data guard (whole-event and inline redaction). |
+| `src/db.py` | SQLite schema, guarded inserts, 14-day purge, VACUUM, KPI stats. |
+| `src/compressor.py` | Sessionizer and cross-week digest builder. |
+| `src/analyzer.py` | Weekly trigger rule, model auto-selection, grounded Gemini call, report parsing and saving. |
+| `src/codegen.py` | On-demand starter-script generator. |
+| `src/dashboard.py` | PySide6 desktop dashboard and Settings tab. |
+| `src/appconfig.py` | Paths, `state.json`, `blacklist.json`, `config.json`, `.env` helpers. |
+| `chrome_extension/` | Manifest V3 extension (`manifest.json`, `background.js`, `content.js`). It has no popup and no UI. |
+
+## Repository layout
+
+```
+FlowMiner/
+├─ README.md                  ← this file (single source of truth)
+├─ requirements.txt           ← runtime deps
+├─ requirements-dev.txt       ← + pytest, pyinstaller
+├─ .env.example               ← GEMINI_API_KEY=
+├─ src/
+│  ├─ appconfig.py  privacy.py  db.py  compressor.py  analyzer.py  codegen.py
+│  ├─ collectors.py  game_guard.py  local_server.py
+│  ├─ daemon.py               → FlowMinerDaemon.exe
+│  └─ dashboard.py            → FlowMinerDashboard.exe
+├─ chrome_extension/
+│  ├─ manifest.json  background.js  content.js
+├─ scripts/
+│  ├─ build.ps1               ← PyInstaller --noconsole --onefile → dist/
+│  ├─ install_autostart.ps1   ← Task Scheduler "At log on", hidden, restart on failure
+│  └─ uninstall_autostart.ps1
+├─ tests/
+│  ├─ seed_mock_logs.py       ← realistic 14-day multi-week mock data
+│  ├─ conftest.py  test_db.py  test_compressor.py  test_local_server.py  test_analyzer.py
+└─ data/                      ← runtime data (git-ignored except defaults)
+   ├─ activity_logs.db        ← SQLite, 14-day rolling
+   ├─ state.json              ← last_weekly_analysis_week, last_auto_launch
+   ├─ blacklist.json          ← {"processes": [...]}
+   ├─ config.json             ← tracked_folders, model_override
+   ├─ daemon.log              ← rotating log (1 MB × 3)
+   ├─ reports/report_<ISO_WEEK>.json
+   └─ scripts/                ← default save location for generated code
+```
+
+All paths resolve from **FLOWMINER_HOME**. By default this is the repo root (`D:\App_Portforlios\FlowMiner`). For the built exes it is the folder that contains `dist\`. Tests override it with the `FLOWMINER_HOME` environment variable.
+
+## Data flow
+
+1. **Capture.** Each collector builds an event dict (`source`, `event_type`, `app_name`, `window_title`, `url`, `control_type`, `element_name`, `text`, `detail`) and calls `sink()`. Nothing is captured while `is_paused()` is true.
+
+   | Source | Event types |
+   |---|---|
+   | `os` | `FOCUS_CHANGE` |
+   | `uia` | `UI_CLICK` (invoked element), `UI_FOCUS` (Edit, Document or ComboBox that gets focus) |
+   | `clipboard` | `CLIPBOARD_COPY` (full text, source app, foreground title, last Chrome URL) |
+   | `fs` | `FILE_CREATED`, `FILE_RENAMED`, `FILE_MOVED` |
+   | `chrome` | `CHROME_TAB_ACTIVATED`, `CHROME_NAVIGATE`, `CHROME_CLICK`, `CHROME_COPY`, `CHROME_FORM_SUBMIT` |
+
+2. **Guard.** `db.Database.insert_event` always passes the event through `privacy.sanitize_event` before writing it (see the privacy section below).
+3. **Store.** The event goes into the SQLite `events` table (WAL mode), indexed on `timestamp`. Each text field is capped at 20,000 characters.
+4. **Retain.** When the daemon starts, and every 24 hours after that, it deletes rows where `timestamp < now - 14 days`. It runs `VACUUM` when the last VACUUM is 7 or more days old.
+5. **Compress.** `compressor.build_digest` does the following:
+   - collapses consecutive duplicate events
+   - splits sessions at 10-minute idle gaps
+   - tags each session `Week 1 (Days 1-7)` or `Week 2 (Days 8-14)`
+   - renders numbered step chains with text previews
+   - adds cross-week aggregates (time by app, top web locations, app switches, recurring 3-step chains with per-week counts)
+   - shrinks previews and steps until the digest is under 45k tokens
+6. **Analyze.** `analyzer.run_analysis` sends one Gemini call with Google Search grounding and saves the result to `data/reports/report_<ISO_WEEK>.json`.
+7. **Act.** The dashboard shows the report. **Generate Ready-to-Run Code** calls `codegen.generate_code`.
+
+## Privacy and security rules
+
+- **Local only.** The only network traffic is (a) the Chrome extension posting to `127.0.0.1:18923` and (b) the dashboard calling the Gemini API when you run an analysis or generate code. The daemon never talks to the internet.
+- **Loopback server hardening** (`src/local_server.py`):
+  - It binds to `127.0.0.1` only. Asking it to bind to any other host raises an error, and because it never listens on an external interface, Windows Firewall does not prompt.
+  - It accepts requests with no `Origin` or with a `chrome-extension://` origin. Requests from web-page origins get **403**.
+  - It requires an `X-FlowMiner` header. This forces a CORS pre-flight, so web pages cannot send blind "simple" POSTs.
+  - The `Host` header must be `127.0.0.1:18923` or `localhost:18923`, which blocks DNS rebinding.
+  - Bodies are limited to 256 KB of JSON, with at most 200 events per batch, and only whitelisted `event_type`s are accepted.
+- **Whole-event redaction.** For the cases below, every text field becomes `[REDACTED_SENSITIVE]`. URLs keep only `scheme://host/`.
+  - password controls: UIA `IsPassword`, `input[type="password"]`, and forms that contain a password field
+  - password managers: 1Password, Bitwarden, KeePass/KeePassXC, LastPass, Dashlane, NordPass, RoboForm, Enpass, Proton Pass
+  - clipboard content flagged by Windows with `ExcludeClipboardContentFromMonitorProcessing` or `CanIncludeInClipboardHistory=0`
+  - sensitive domains: banks (including KB, Shinhan, Woori, Hana, IBK, NongHyup and KakaoBank), payments, crypto, identity providers, tax and government sites, any host label containing `bank`, and login, OAuth, MFA or password paths
+- **Inline redaction** of the following patterns in every other event:
+  - credit-card numbers (Luhn-checked)
+  - US SSNs and Korean resident registration numbers
+  - API keys: OpenAI/Anthropic `sk-`, Google `AIza`, GitHub `ghp_`/`github_pat_`, AWS `AKIA`, Slack `xox`, Stripe keys
+  - `Bearer` tokens, JWTs and PEM private keys
+  - `password=` / `api_key:` / `token=`-style pairs
+  - secret-looking URL query or fragment parameters (`token`, `key`, `code`, `session`, `sig`, …)
+- Chrome form submits record field **names** only, never values. The content script never records keystrokes.
+- Redacted rows have `redacted = 1`.
+- **Git hygiene.** `.env`, `data/*.db`, `data/state.json`, `data/config.json`, logs, `data/reports/*`, `dist/`, `build/`, `*.spec` and `*.exe` are all git-ignored.
+
+## Anti-cheat safety and game guard
+
+- **Strict ban:** FlowMiner never installs `WH_KEYBOARD_LL` or `WH_MOUSE_LL` hooks. Input context comes only from accessibility events (`SetWinEventHook` with `WINEVENT_OUTOFCONTEXT`), UI Automation, the clipboard listener, file-system notifications and the Chrome extension.
+- `GameGuard` checks running processes every 3 seconds against `data/blacklist.json` (reloaded every 30 seconds). The default blacklist is:
+  ```json
+  {"processes": ["League of Legends.exe", "LeagueClient.exe", "VALORANT-Win64-Shipping.exe", "vgtray.exe"]}
+  ```
+- While any blacklisted process runs, **all** collection pauses: foreground, UI Automation, clipboard, file events and HTTP ingestion. The HTTP server answers `202 {"paused": true}`. Collection resumes automatically when the process exits, and the tray icon turns grey while paused.
+- `vgtray.exe` is the Riot Vanguard tray app, and it usually runs all the time once Vanguard is installed. If it stays in the blacklist, FlowMiner pauses whenever Vanguard is loaded, not only while a game runs. To log outside game sessions, remove `vgtray.exe` in **Settings → Game / app blacklist** and keep the game executables.
+
+## Monday 8:00 AM trigger logic
+
+The daemon checks the following when it starts, after a wake from sleep (a scheduler tick that arrives more than 150 seconds late), and every 60 seconds:
+
+```python
+monday_8am = this ISO week's Monday at 08:00 (local time)
+due = now >= monday_8am and state["last_weekly_analysis_week"] != "<ISO_YEAR>-W<ISO_WEEK>"
+```
+
+- If the condition is true, the daemon launches `FlowMinerDashboard.exe --auto-analyze` (in dev mode, `pythonw src/dashboard.py --auto-analyze`). This also covers a first boot on Tuesday or Wednesday, because the check is "has Monday 08:00 passed", not "is it Monday 08:00".
+- The dashboard writes `last_weekly_analysis_week` to `data/state.json` only after the analysis **completes successfully**.
+- If the analysis fails (for example, no API key or no network), the daemon relaunches it at most once every 6 hours for that week (`state["last_auto_launch"]`).
+- The ISO year rollover is handled, for example `2026-W53` → `2027-W01`.
+
+## Gemini analysis
+
+- **SDK:** the official `google-genai` (`from google import genai`).
+- **Model auto-selection** (`analyzer.select_model`): the order is a Settings override first, then the newest model from `client.models.list()`, then the fallback `gemini-2.5-pro`.
+  - Only models that support `generateContent` are considered.
+  - Names must match `gemini-<version>-pro[-suffix]`. Variants for TTS, image, embedding, audio, live, computer-use and `customtools` are excluded.
+  - Models are sorted by version number. For the same version, stable beats preview, and a newer date suffix wins.
+- **Grounding:** `GenerateContentConfig(tools=[Tool(google_search=GoogleSearch())])`. The prompt tells Gemini to check reviews, benchmarks and releases from the **past 30 days**. It also tells it to prefer **free, local-first** tools for this Windows stack (Python, PowerShell, Chrome extensions, Excel/Google Sheets, Power Automate Desktop/Copilot Studio, AutoHotkey, local LLMs) before paid SaaS.
+- **Cross-week filter:** a workflow is kept only if it appears in both weeks, or at least 3 times in total.
+- **Report** `data/reports/report_<ISO_WEEK>.json`:
+  ```json
+  {
+    "iso_week": "2026-W51", "generated_at": "…", "model": "gemini-…-pro…", "summary": "…",
+    "workflows": [{
+      "priority_rank": 1,
+      "workflow_name": "LinkedIn job → Google Sheets tracker",
+      "observed_pattern": ["Chrome: linkedin.com/jobs/view/{id}", "copy title", "Sheets: click A42", "…"],
+      "frequency_14d": "Total 20 times (Week 1: 8, Week 2: 12)",
+      "weekly_time_saved_mins": 45,
+      "automation_level": "Full Automation",
+      "automation_rationale": "…",
+      "recommended_tools": [{"name": "…", "cost": "Free / Local", "why": "…", "recent_review_insight": "…", "source_url": "…"}],
+      "implementation_summary": "…"
+    }],
+    "grounding_sources": [{"title": "…", "uri": "…"}], "search_queries": ["…"],
+    "digest_stats": {…}, "digest_tokens_est": 13010
+  }
+  ```
+- The model returns JSON inside its text. `analyzer.extract_json` tolerates code fences and surrounding prose, and `normalize_report` coerces the field types.
+
+## Dashboard
+
+`python src/dashboard.py [--analyze-now | --auto-analyze]` or `dist\FlowMinerDashboard.exe`.
+
+- **Insights tab**
+  - KPI cards: **14-Day Logged Hours** (gaps between events, each capped at 5 minutes), **Active Apps Tracked**, **Recurring Workflows Found** and **Est. Weekly Time Reclaimable**.
+  - A filterable recommendations table (**All**, **Full Automation**, **Half Automation**).
+  - A detail panel that shows the observed chain, the reason for Full or Half automation, tool review insights with source links, and the implementation summary.
+  - **Generate Ready-to-Run Code** asks the report's Gemini Pro model for a complete Python, PowerShell or Chrome-extension starter script. The dialog has **Copy to Clipboard** and **Save Script to Disk** (default folder `data/scripts/`).
+- **Settings tab**
+  - `GEMINI_API_KEY`, saved to `.env`.
+  - The auto-selected model (with **Detect newest model**) and an optional override.
+  - A `blacklist.json` editor.
+  - Tracked folders, saved to `data/config.json`. Restart the daemon to apply them.
+
+## Setup (development)
+
+Requirements: Windows 10/11, Python 3.12 (64-bit), Google Chrome.
+
+```powershell
+cd D:\App_Portforlios\FlowMiner
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+Copy-Item .env.example .env    # then put your key in .env, or use Dashboard > Settings
+```
+
+Run in dev mode:
+
+```powershell
+.\.venv\Scripts\pythonw.exe src\daemon.py          # tray daemon (pythonw = no console)
+.\.venv\Scripts\python.exe src\dashboard.py         # dashboard
+.\.venv\Scripts\python.exe src\analyzer.py --dry-run      # print the 14-day digest, no API call
+.\.venv\Scripts\python.exe src\analyzer.py --list-models  # print the auto-selected Gemini Pro model
+.\.venv\Scripts\python.exe src\analyzer.py                # full analysis from the CLI
+```
+
+## Chrome extension installation
+
+1. Open `chrome://extensions` in Chrome.
+2. Turn on **Developer mode** (top-right toggle).
+3. Click **Load unpacked** and select `D:\App_Portforlios\FlowMiner\chrome_extension`.
+4. The extension, **FlowMiner Local Bridge**, has no popup or icon UI. It needs the `tabs` permission and host access only to `http://127.0.0.1:18923/*`. It runs on `http(s)` pages, and incognito is not allowed.
+5. Check that it works: with the daemon running, open `http://127.0.0.1:18923/health`. It should return `{"ok": true, ...}`. Browse for a minute, then run `python src/analyzer.py --dry-run` and look for `Chrome open …` lines.
+
+The extension batches events every 1.5 seconds. If the daemon is offline or paused, it drops them silently. After you edit the extension files, click **Reload** on the extension card.
+
+## Build and autostart (PowerShell)
+
+```powershell
+# 1) Build both exes into dist\ (PyInstaller --noconsole --onefile)
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1          # add -Clean for a fresh build
+
+# 2) Register FlowMinerDaemon.exe in Task Scheduler (At log on, hidden, restart on failure every 1 min) and start it now
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1
+#    or, without building: run the venv's pythonw src\daemon.py at log on
+powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -DevMode
+
+# 3) Remove autostart (data is kept)
+powershell -ExecutionPolicy Bypass -File scripts\uninstall_autostart.ps1
+```
+
+`FlowMinerDaemon.exe` and `FlowMinerDashboard.exe` must stay side by side in `dist\`. The daemon launches the dashboard from its own folder, and both store data in `..\data`.
+
+## Testing
+
+```powershell
+.\.venv\Scripts\python.exe tests\seed_mock_logs.py --reset   # 14 days of realistic multi-week mock data
+.\.venv\Scripts\python.exe -m pytest -q                       # unit + integration tests
+```
+
+`seed_mock_logs.py` generates these recurring patterns, which appear in both weeks:
+
+1. Coursera transcript → Gemini → Notepad notes, on weekday evenings.
+2. LinkedIn job details → Google Sheets job tracker.
+3. Downloads invoice PDF → rename → move to `Documents\Invoices`.
+4. Daily standup: Slack → Jira → VS Code.
+
+It also adds one-off noise and sensitive events (a bank login page, a card number, a 1Password copy, an API key) that must be redacted.
+
+Test coverage:
+
+| File | Covers |
+|---|---|
+| `test_db.py` | insert/fetch; password-control, password-manager and sensitive-domain redaction; inline patterns (card, SSN, RRN, API keys, JWT, Bearer, `password=`); URL query scrubbing; **14-day purge**; VACUUM schedule; KPI stats |
+| `test_compressor.py` | duplicate collapsing, sessionizing, week tagging, URL id normalization, cross-week digest on mock data, token budget |
+| `test_local_server.py` | real HTTP against `127.0.0.1`: batch ingest, redaction via the endpoint, web-origin rejection, required header, DNS-rebinding Host check, bad JSON or type, pause handling, size limit, loopback-only bind |
+| `test_analyzer.py` | Monday 08:00 trigger (including Wednesday first boot and ISO-year rollover), state recording, model ranking and fallback, JSON extraction and normalization, end-to-end analysis with a mocked Gemini client (grounding tool, report file, sources), codegen parsing, game guard pause/resume, default blacklist |
+
+The tests never touch the real `data/` folder, because each test gets its own `FLOWMINER_HOME`, and they never call the real Gemini API.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Nothing is logged and the tray icon is grey | A blacklisted process is running (often `vgtray.exe`, see the game guard section above), or logging was paused manually. Check the first tray menu line and `data/daemon.log`. |
+| Chrome events are missing | Make sure the daemon is running and `http://127.0.0.1:18923/health` responds, the extension is loaded, and nothing else uses port 18923 (`Get-NetTCPConnection -LocalPort 18923`). |
+| "GEMINI_API_KEY is not set" | Go to Dashboard → Settings → Gemini API key → Save. The key is stored in `.env`. |
+| Wrong or unavailable model | Set an override in Settings, for example `gemini-2.5-pro`. |
+| Two daemons running | Not possible: a named mutex `Local\FlowMinerDaemon` makes the second instance exit. |
