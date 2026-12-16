@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "FlowMiner Local Bridge",
+  "version": "1.0.0",
+  "description": "Streams tab changes, URLs, click targets and copy context to the local FlowMiner daemon at 127.0.0.1:18923. No data leaves this PC.",
+  "permissions": ["tabs"],
+  "host_permissions": ["http://127.0.0.1:18923/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "incognito": "not_allowed"
+}
