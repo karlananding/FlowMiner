@@ -55,8 +55,19 @@ def dashboard_command(*args: str) -> list[str]:
 
 
 def launch_dashboard(*args: str) -> None:
+    """Focus (and pass the request to) a running dashboard; spawn one only if none exists."""
+    import singleton
+
+    action = singleton.action_from_args("--auto-analyze" in args, "--analyze-now" in args)
+    try:
+        if singleton.focus_or_signal_running_dashboard(action):
+            log.info("Dashboard already running - focused it (request: %s)", action)
+            return
+    except Exception:
+        log.exception("Could not check for a running dashboard; launching a new one")
     cmd = dashboard_command(*args)
     log.info("Launching dashboard: %s", " ".join(cmd))
+    singleton.allow_foreground_for_others()
     try:
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(cmd, cwd=str(appconfig.home()), creationflags=flags, close_fds=True)

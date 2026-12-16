@@ -10,6 +10,7 @@ data/*.db-shm
 data/*.db-journal
 data/state.json
 data/auth_token.txt
+data/dashboard_request.json
 chrome_extension/config.js
 data/config.json
 data/daemon.log

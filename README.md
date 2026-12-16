@@ -61,6 +61,7 @@ FlowMinerDashboard.exe (PySide6)
 | `src/analyzer.py` | Weekly trigger rule, model auto-selection, grounded Gemini call, report parsing and saving. |
 | `src/codegen.py` | On-demand starter-script generator. |
 | `src/dashboard.py` | PySide6 desktop dashboard and Settings tab. |
+| `src/singleton.py` | Single-instance dashboard: named mutex, finding and focusing the existing window, request hand-off. |
 | `src/appconfig.py` | Paths, `state.json`, `blacklist.json`, `config.json`, `.env`, local auth token and its `config.js` mirror. |
 | `src/hardening.py` | NTFS permission hardening (`icacls`) for `.env`, the database, the token, the reports folder and `config.js`. |
 | `chrome_extension/` | Manifest V3 extension (`manifest.json`, `background.js`, `content.js`, generated `config.js`). It has no popup and no UI. |
@@ -75,7 +76,7 @@ FlowMiner/
 ├─ .env.example               ← GEMINI_API_KEY=
 ├─ src/
 │  ├─ appconfig.py  privacy.py  db.py  compressor.py  analyzer.py  codegen.py
-│  ├─ collectors.py  game_guard.py  local_server.py  hardening.py
+│  ├─ collectors.py  game_guard.py  local_server.py  hardening.py  singleton.py
 │  ├─ daemon.py               → FlowMinerDaemon.exe
 │  └─ dashboard.py            → FlowMinerDashboard.exe
 ├─ chrome_extension/
@@ -89,7 +90,7 @@ FlowMiner/
 │  └─ uninstall_autostart.ps1
 ├─ tests/
 │  ├─ seed_mock_logs.py       ← realistic 14-day multi-week mock data
-│  ├─ conftest.py  test_db.py  test_compressor.py  test_local_server.py  test_analyzer.py  test_security.py
+│  ├─ conftest.py  test_db.py  test_compressor.py  test_local_server.py  test_analyzer.py  test_security.py  test_singleton.py
 └─ data/                      ← runtime data (git-ignored except defaults)
    ├─ activity_logs.db        ← SQLite, 14-day rolling
    ├─ auth_token.txt          ← local endpoint secret, secrets.token_hex(32)
@@ -222,6 +223,12 @@ due = now >= monday_8am and state["last_weekly_analysis_week"] != "<ISO_YEAR>-W<
 
 `python src/dashboard.py [--analyze-now | --auto-analyze]` or `dist\FlowMinerDashboard.exe`.
 
+- **Single instance** (`src/singleton.py`). Only one dashboard window ever exists:
+  - The dashboard takes the named mutex `Local\FlowMinerDashboardSingleton` at startup.
+  - If a second launch finds it taken (`ERROR_ALREADY_EXISTS`, 183), it writes its request (`show`, `analyze-now` or `auto-analyze`) to `data/dashboard_request.json`, restores the existing window (`SW_RESTORE`), brings it to the foreground, and exits with code 0.
+  - The running window checks for requests every 0.7 s. It raises itself, and `--auto-analyze` / `--analyze-now` start an analysis there. If an analysis is already running, a new one is not started, but an `auto-analyze` request still marks the week as done when it finishes.
+  - The daemon's tray items (**Open Dashboard**, **Analyze Now**) and the weekly trigger check for an existing dashboard window or process first, and focus or signal it instead of spawning a new one.
+
 - **Insights tab**
   - KPI cards: **14-Day Logged Hours** (gaps between events, each capped at 5 minutes), **Active Apps Tracked**, **Recurring Workflows Found** and **Est. Weekly Time Reclaimable**.
   - A filterable recommendations table (**All**, **Full Automation**, **Half Automation**).
@@ -313,6 +320,7 @@ Test coverage:
 | `test_local_server.py` | real HTTP against `127.0.0.1`: batch ingest, redaction via the endpoint, web-origin rejection, token required on every request, DNS-rebinding Host check, bad JSON or type, pause handling, size limit, loopback-only bind |
 | `test_analyzer.py` | Monday 08:00 trigger (including Wednesday first boot and ISO-year rollover), state recording, model priority (carbon > neon > hydrogen/newest pro, fallback), high thinking on carbon for analysis and codegen, JSON extraction and normalization, end-to-end analysis with a mocked Gemini client (grounding tool, report file, sources), codegen parsing, game guard pause/resume, default blacklist (Vanguard's `vgtray.exe` does not pause logging) |
 | `test_security.py` | auth token creation and reuse, `config.js` mirror, `.gitignore` entries, `icacls` arguments, real NTFS ACL check (only the current user and SYSTEM, no inherited entries), `harden_all` coverage, secret-window redaction (`.env`, credentials, secret, keychain), expanded JWT/PAT/`sk-ant`/`AIza` patterns |
+| `test_singleton.py` | second mutex reports already-running; request hand-off (consumed once, stale or invalid requests ignored); focus-instead-of-spawn decision, including a dashboard that is still starting; the daemon never spawns when a dashboard exists; a real minimized Win32 window is found and restored |
 
 `test_local_server.py` also covers the token: requests with no token, a wrong token or only the old `X-FlowMiner` header get 403 and nothing is stored, and a valid token gets 200.
 

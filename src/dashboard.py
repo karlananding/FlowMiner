@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 import analyzer
 import appconfig
 import codegen
+import singleton
 from db import Database
 
 ACCENT = "#2563eb"
@@ -178,7 +179,7 @@ class CodeDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self, auto_analyze: bool = False, analyze_now: bool = False):
         super().__init__()
-        self.setWindowTitle("FlowMiner – Workflow Automation Insights")
+        self.setWindowTitle(singleton.WINDOW_TITLE)
         self.resize(1280, 820)
         self.report: dict | None = None
         self.filter = "All"
@@ -197,6 +198,10 @@ class MainWindow(QMainWindow):
 
         self.load_latest()
         self.refresh_kpis()
+        singleton.take_request()  # drop anything stale from before this instance existed
+        self._req_timer = QTimer(self)
+        self._req_timer.timeout.connect(self._poll_requests)
+        self._req_timer.start(700)
         if auto_analyze or analyze_now:
             self.start_analysis()
 
@@ -380,6 +385,33 @@ class MainWindow(QMainWindow):
         self.gen_btn.setEnabled(True)
 
     # ---------------------------------------------------------- actions
+    # ------------------------------------------------- single instance
+    def _poll_requests(self) -> None:
+        """Handle requests handed over by a second dashboard launch or the tray."""
+        action = singleton.take_request()
+        if not action:
+            return
+        self.bring_to_front()
+        if action == "auto-analyze":
+            self.auto_analyze = True  # mark the week when the (running or new) analysis finishes
+        if action in ("auto-analyze", "analyze-now"):
+            self.tabs.setCurrentIndex(0)
+            if self.analysis_running:
+                self.set_status(self.status.text() or "Analysis already running…", busy=True)
+            else:
+                self.start_analysis()
+
+    def bring_to_front(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    @property
+    def analysis_running(self) -> bool:
+        return not self.analyze_btn.isEnabled()
+
     def start_analysis(self) -> None:
         if not appconfig.get_api_key():
             self.set_status("Add your GEMINI_API_KEY in Settings to run the analysis.")
@@ -588,12 +620,23 @@ def main() -> None:
     args = ap.parse_args()
     appconfig.data_dir()  # creates FLOWMINER_HOME\data if it does not exist yet
     os.chdir(appconfig.home())
+
+    # Single instance: hand the request to the running window, focus it, exit.
+    mutex = singleton.Mutex()
+    if mutex.already_running:
+        singleton.post_request(singleton.action_from_args(args.auto_analyze, args.analyze_now))
+        singleton.allow_foreground_for_others()
+        singleton.wait_and_focus()
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     app.setApplicationName("FlowMiner")
     app.setStyleSheet(QSS)
     win = MainWindow(auto_analyze=args.auto_analyze, analyze_now=args.analyze_now)
     win.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    mutex.release()
+    sys.exit(code)
 
 
 if __name__ == "__main__":
