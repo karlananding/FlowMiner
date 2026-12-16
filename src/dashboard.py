@@ -471,13 +471,14 @@ class MainWindow(QMainWindow):
         v.addLayout(row)
 
         # model
-        v = section("Reasoning model", "Auto-selects the newest gemini-*-pro model from the API at analysis time "
+        v = section("Reasoning model", "Auto-selects the highest-reasoning model your API key can use at analysis "
+                    "time: gemini-4 carbon (thinking: high) > neon > hydrogen / newest gemini-*-pro "
                     f"(fallback {appconfig.DEFAULT_FALLBACK_MODEL}). Set an override to pin one.")
         row = QHBoxLayout()
         row.addWidget(QLabel("Auto-selected:"))
         self.model_label = QLabel((self.report or {}).get("model", "not detected yet"))
         self.model_label.setStyleSheet("font-weight:600")
-        detect = QPushButton("Detect newest model")
+        detect = QPushButton("Detect best model")
         detect.clicked.connect(self._detect_model)
         row.addWidget(self.model_label)
         row.addStretch()

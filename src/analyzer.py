@@ -44,27 +44,50 @@ def mark_weekly_done(now: datetime | None = None) -> str:
 
 
 # ----------------------------------------------------------- model selection
-_PRO_RE = re.compile(
-    r"^gemini-(?P<ver>\d+(?:\.\d+)?)-pro(?P<suffix>(?:-[a-z0-9.]+)*)$"
+# Priority favours maximum reasoning over speed:
+#   tier 3: gemini-4+ "carbon" (flagship reasoning, native Search grounding)
+#   tier 2: gemini-4+ "neon"
+#   tier 1: gemini-4+ "hydrogen" or any gemini-*-pro, newest version first
+_MODEL_RE = re.compile(
+    r"^gemini-(?P<ver>\d+(?:\.\d+)?)-(?P<family>carbon|neon|hydrogen|pro)(?P<suffix>(?:-[a-z0-9.]+)*)$"
 )
+FAMILY_TIER = {"carbon": 3, "neon": 2, "hydrogen": 1, "pro": 1}
+MIN_NAMED_FAMILY_VERSION = (4, 0)  # carbon / neon / hydrogen count only from Gemini 4 on
 _EXCLUDE = ("tts", "image", "vision", "embedding", "audio", "live", "computer-use", "customtools", "native")
 
 
 def _model_rank(name: str) -> tuple | None:
-    """Sort key for a model id, or None when it is not a text Pro model."""
+    """Sort key for a model id, or None when it is not an eligible reasoning model."""
     short = name.split("/")[-1]
-    m = _PRO_RE.match(short)
+    m = _MODEL_RE.match(short)
     if not m or any(x in short for x in _EXCLUDE):
         return None
     ver = tuple(int(p) for p in m.group("ver").split("."))
     ver = ver + (0,) * (2 - len(ver))
+    family = m.group("family")
+    if family != "pro" and ver < MIN_NAMED_FAMILY_VERSION:
+        return None
     suffix = m.group("suffix")
     stable = 0 if ("preview" in suffix or "exp" in suffix) else 1
     dated = re.findall(r"\d{2}-\d{2}|\d{3,}", suffix)
-    return (ver, stable, dated[-1] if dated else "", short)
+    return (FAMILY_TIER[family], ver, stable, dated[-1] if dated else "", short)
 
 
-def pick_newest_pro(names: list[str]) -> str | None:
+def uses_high_thinking(model: str) -> bool:
+    """Carbon-family models run with thinking_level=high."""
+    return "-carbon" in model.split("/")[-1]
+
+
+def thinking_config(model: str):
+    """ThinkingConfig(thinking_level='high') for carbon models, else None."""
+    if not uses_high_thinking(model):
+        return None
+    from google.genai import types
+
+    return types.ThinkingConfig(thinking_level="high")
+
+
+def pick_best_model(names: list[str]) -> str | None:
     ranked = [(r, n.split("/")[-1]) for n in names if (r := _model_rank(n))]
     if not ranked:
         return None
@@ -72,8 +95,11 @@ def pick_newest_pro(names: list[str]) -> str | None:
     return ranked[0][1]
 
 
+pick_newest_pro = pick_best_model  # backwards-compatible name
+
+
 def select_model(client: Any = None, override: str | None = None) -> str:
-    """Resolve the model to use: Settings override > newest listed Pro > fallback."""
+    """Resolve the model: Settings override > gemini-4 carbon > neon > hydrogen / newest Pro > fallback."""
     override = (override if override is not None else appconfig.load_config().get("model_override", "")).strip()
     if override:
         return override
@@ -86,7 +112,7 @@ def select_model(client: Any = None, override: str | None = None) -> str:
             if actions and "generateContent" not in actions:
                 continue
             names.append(getattr(m, "name", "") or "")
-        best = pick_newest_pro(names)
+        best = pick_best_model(names)
     except Exception:
         best = None
     return best or appconfig.DEFAULT_FALLBACK_MODEL
@@ -270,15 +296,19 @@ def run_analysis(progress: Callable[[str], None] | None = None, model_override: 
     say(f"Digest ready: {digest.stats['sessions']} sessions, ~{digest.est_tokens:,} tokens.")
 
     client = client or make_client()
-    say("Selecting the newest Gemini Pro model…")
+    say("Selecting the highest-reasoning Gemini model…")
     model = select_model(client, model_override)
-    say(f"Reasoning with {model} + Google Search grounding (this can take a few minutes)…")
+    thinking = thinking_config(model)
+    say(f"Reasoning with {model}{' (thinking: high)' if thinking else ''} + Google Search grounding "
+        "(this can take a few minutes)…")
 
     from google.genai import types
 
     config = types.GenerateContentConfig(
         tools=[types.Tool(google_search=types.GoogleSearch())],
-        temperature=0.4,
+        thinking_config=thinking,
+        # Thinking models are tuned for their default temperature; only pin it for the others.
+        temperature=None if thinking else 0.4,
     )
     t0 = time.time()
     response = client.models.generate_content(model=model, contents=build_prompt(digest.text, now), config=config)
@@ -289,6 +319,7 @@ def run_analysis(progress: Callable[[str], None] | None = None, model_override: 
         "iso_week": appconfig.iso_week_key(now),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "model": model,
+        "thinking_level": "high" if thinking else None,
         "elapsed_s": round(time.time() - t0, 1),
         "window_days": 14,
         "digest_stats": digest.stats,

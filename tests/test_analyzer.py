@@ -41,6 +41,38 @@ def test_pick_newest_pro():
     assert analyzer.pick_newest_pro(names) == "gemini-3.1-pro-preview"
 
 
+FRONTIER = ["models/gemini-2.5-pro", "models/gemini-3.1-pro-preview", "models/gemini-4-argon",
+            "models/gemini-4-hydrogen", "models/gemini-4-neon", "models/gemini-4-carbon"]
+
+
+def test_carbon_is_top_priority():
+    assert analyzer.pick_best_model(FRONTIER) == "gemini-4-carbon"
+    assert analyzer.pick_best_model(FRONTIER + ["models/gemini-4.5-carbon-preview"]) == "gemini-4.5-carbon-preview"
+
+
+def test_neon_beats_pro_when_carbon_missing():
+    names = [n for n in FRONTIER if "carbon" not in n]
+    assert analyzer.pick_best_model(names) == "gemini-4-neon"
+
+
+def test_hydrogen_or_newest_pro_as_third_tier():
+    assert analyzer.pick_best_model(["gemini-3.1-pro-preview", "gemini-4-hydrogen"]) == "gemini-4-hydrogen"
+    assert analyzer.pick_best_model(["gemini-4-hydrogen", "gemini-4.5-pro"]) == "gemini-4.5-pro"
+    assert analyzer.pick_best_model(["gemini-2.5-pro", "gemini-3.1-pro-preview"]) == "gemini-3.1-pro-preview"
+
+
+def test_named_families_require_gemini_4():
+    assert analyzer.pick_best_model(["gemini-3-carbon", "gemini-2.5-pro"]) == "gemini-2.5-pro"
+
+
+def test_high_thinking_only_for_carbon():
+    cfg = analyzer.thinking_config("gemini-4-carbon")
+    assert cfg is not None and str(cfg.thinking_level).upper().endswith("HIGH")
+    assert analyzer.thinking_config("models/gemini-4.5-carbon-preview") is not None
+    assert analyzer.thinking_config("gemini-4-neon") is None
+    assert analyzer.thinking_config("gemini-3.1-pro-preview") is None
+
+
 def test_stable_beats_preview_of_same_version():
     assert analyzer.pick_newest_pro(["gemini-3.1-pro-preview", "gemini-3.1-pro"]) == "gemini-3.1-pro"
     assert analyzer.pick_newest_pro(["gemini-3.1-pro", "gemini-4-pro-preview"]) == "gemini-4-pro-preview"
@@ -99,18 +131,18 @@ def test_normalize_report():
 
 # ------------------------------------------------- pipeline (mocked)
 class FakeModels:
-    def __init__(self):
+    def __init__(self, names=("gemini-2.5-pro", "gemini-3.1-pro-preview")):
         self.calls = []
+        self.names = names
 
     def list(self):
-        return [SimpleNamespace(name="models/gemini-2.5-pro", supported_actions=["generateContent"]),
-                SimpleNamespace(name="models/gemini-3.1-pro-preview", supported_actions=["generateContent"])]
+        return [SimpleNamespace(name=f"models/{n}", supported_actions=["generateContent"]) for n in self.names]
 
     def generate_content(self, model, contents, config=None):
         self.calls.append((model, contents, config))
         gm = SimpleNamespace(web_search_queries=["best free invoice OCR 2026"],
                              grounding_chunks=[SimpleNamespace(web=SimpleNamespace(uri="https://ex.com/r", title="Review"))])
-        if config is None:  # codegen call
+        if config is None or not config.tools:  # codegen call (no search tool)
             return SimpleNamespace(text="```python\n# file: job_tracker.py\nprint('hi')\n```", candidates=[])
         return SimpleNamespace(text=json.dumps(SAMPLE), candidates=[SimpleNamespace(grounding_metadata=gm)])
 
@@ -129,6 +161,25 @@ def test_run_analysis_end_to_end(db):
     assert saved["model"] == model and len(saved["workflows"]) == 2
     assert saved["grounding_sources"][0]["uri"] == "https://ex.com/r"
     assert analyzer.load_report()["iso_week"] == report["iso_week"]
+
+
+def test_run_analysis_prefers_carbon_with_high_thinking(db):
+    now = datetime.now()
+    db.insert_many(seed_mock_logs.build(now))
+    client = SimpleNamespace(models=FakeModels(("gemini-3.1-pro-preview", "gemini-4-neon", "gemini-4-carbon")))
+    _, report = analyzer.run_analysis(client=client, db=db, now=now, model_override="")
+    model, _, config = client.models.calls[0]
+    assert model == "gemini-4-carbon" and report["model"] == "gemini-4-carbon"
+    assert str(config.thinking_config.thinking_level).upper().endswith("HIGH")
+    assert config.tools[0].google_search is not None
+    assert report["thinking_level"] == "high"
+
+
+def test_codegen_uses_high_thinking_for_carbon():
+    client = SimpleNamespace(models=FakeModels())
+    codegen.generate_code(SAMPLE["workflows"][1], model="gemini-4-carbon", client=client)
+    _, _, config = client.models.calls[0]
+    assert str(config.thinking_config.thinking_level).upper().endswith("HIGH")
 
 
 def test_codegen_parses_code_block():
@@ -165,3 +216,13 @@ def test_game_guard_pauses_and_resumes():
 def test_default_blacklist_file_created():
     assert appconfig.load_blacklist() == appconfig.DEFAULT_BLACKLIST
     assert appconfig.blacklist_path().exists()
+    assert "vgtray.exe" not in [p.lower() for p in appconfig.load_blacklist()]
+
+
+def test_vanguard_tray_does_not_pause_logging():
+    """vgtray.exe runs permanently with Riot Vanguard; only the games themselves pause logging."""
+    running = ["explorer.exe", "vgtray.exe", "chrome.exe"]
+    g = GameGuard(process_lister=lambda: running)  # uses the real default blacklist file
+    assert g.check_once() is None and not g.active
+    running.append("VALORANT-Win64-Shipping.exe")
+    assert g.check_once() == "VALORANT-Win64-Shipping.exe" and g.active

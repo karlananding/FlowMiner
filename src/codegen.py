@@ -64,6 +64,13 @@ def generate_code(workflow: dict, model: str | None = None, client: Any = None) 
     client = client or analyzer.make_client()
     model = model or analyzer.select_model(client)
     prompt = PROMPT.format(workflow=json.dumps(workflow, indent=2, ensure_ascii=False))
-    resp = client.models.generate_content(model=model, contents=prompt)
+    thinking = analyzer.thinking_config(model)
+    if thinking is not None:
+        from google.genai import types
+
+        resp = client.models.generate_content(
+            model=model, contents=prompt, config=types.GenerateContentConfig(thinking_config=thinking))
+    else:
+        resp = client.models.generate_content(model=model, contents=prompt)
     lang, filename, code = parse_code_response(getattr(resp, "text", "") or "", workflow.get("workflow_name", ""))
     return GeneratedCode(language=lang, filename=filename, code=code, model=model)

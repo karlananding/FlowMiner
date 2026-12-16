@@ -28,8 +28,10 @@ DEFAULT_BLACKLIST = [
     "League of Legends.exe",
     "LeagueClient.exe",
     "VALORANT-Win64-Shipping.exe",
-    "vgtray.exe",
 ]
+# Not blacklisted on purpose: Riot Vanguard's tray app (vgtray.exe) runs all the time
+# once Vanguard is installed, so listing it would pause logging permanently. The game
+# executables above cover actual play sessions.
 
 
 def _resolve_home() -> Path:

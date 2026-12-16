@@ -1,6 +1,6 @@
 # FlowMiner
 
-FlowMiner is an offline workflow miner for Windows. It runs in the system tray with no server, logs your OS, desktop-app and Chrome activity into a local SQLite database that keeps the last 14 days, and pauses itself while games or anti-cheat software are running. Every Monday it opens a desktop dashboard that uses the newest Gemini Pro model, with Google Search grounding, to find the workflows you repeat across both weeks and suggest how to automate them. It can also generate a starter script for any of them.
+FlowMiner is an offline workflow miner for Windows. It runs in the system tray with no server, logs your OS, desktop-app and Chrome activity into a local SQLite database that keeps the last 14 days, and pauses itself while games are running. Every Monday it opens a desktop dashboard that uses the highest-reasoning Gemini model available (`gemini-4-carbon` with high thinking, when your key has it), with Google Search grounding, to find the workflows you repeat across both weeks and suggest how to automate them. It can also generate a starter script for any of them.
 
 This README is the single source of truth for the project. If code and README disagree, the README is wrong and must be fixed in the same commit.
 
@@ -44,7 +44,7 @@ This README is the single source of truth for the project. If code and README di
 
 FlowMinerDashboard.exe (PySide6)
   compressor.build_digest (14 days → ~15k–45k tokens)
-  analyzer.run_analysis → client.models.list() → newest gemini-*-pro → generate_content(tools=[google_search])
+  analyzer.run_analysis → client.models.list() → gemini-4 carbon > neon > hydrogen/newest pro → generate_content(tools=[google_search], thinking=high on carbon)
   → data/reports/report_<ISO_WEEK>.json → KPI cards, filterable table, detail panel
   codegen.generate_code → ready-to-run Python / PowerShell / Chrome-extension script
 ```
@@ -153,10 +153,10 @@ All paths resolve from **FLOWMINER_HOME**. By default this is the repo root (`D:
 - **Strict ban:** FlowMiner never installs `WH_KEYBOARD_LL` or `WH_MOUSE_LL` hooks. Input context comes only from accessibility events (`SetWinEventHook` with `WINEVENT_OUTOFCONTEXT`), UI Automation, the clipboard listener, file-system notifications and the Chrome extension.
 - `GameGuard` checks running processes every 3 seconds against `data/blacklist.json` (reloaded every 30 seconds). The default blacklist is:
   ```json
-  {"processes": ["League of Legends.exe", "LeagueClient.exe", "VALORANT-Win64-Shipping.exe", "vgtray.exe"]}
+  {"processes": ["League of Legends.exe", "LeagueClient.exe", "VALORANT-Win64-Shipping.exe"]}
   ```
 - While any blacklisted process runs, **all** collection pauses: foreground, UI Automation, clipboard, file events and HTTP ingestion. The HTTP server answers `202 {"paused": true}`. Collection resumes automatically when the process exits, and the tray icon turns grey while paused.
-- `vgtray.exe` is the Riot Vanguard tray app, and it usually runs all the time once Vanguard is installed. If it stays in the blacklist, FlowMiner pauses whenever Vanguard is loaded, not only while a game runs. To log outside game sessions, remove `vgtray.exe` in **Settings → Game / app blacklist** and keep the game executables.
+- `vgtray.exe` (the Riot Vanguard tray app) is **deliberately not** on the default blacklist. It runs all the time once Vanguard is installed, so listing it would pause logging permanently. The game executables above cover actual play sessions, and FlowMiner installs no input hooks for Vanguard to conflict with. You can still add it in **Settings → Game / app blacklist** if you want logging to stop whenever Vanguard is loaded.
 
 ## Monday 8:00 AM trigger logic
 
@@ -175,16 +175,24 @@ due = now >= monday_8am and state["last_weekly_analysis_week"] != "<ISO_YEAR>-W<
 ## Gemini analysis
 
 - **SDK:** the official `google-genai` (`from google import genai`).
-- **Model auto-selection** (`analyzer.select_model`): the order is a Settings override first, then the newest model from `client.models.list()`, then the fallback `gemini-2.5-pro`.
+- **Model auto-selection** (`analyzer.select_model`, also used by `codegen`) favours maximum reasoning over speed. It picks the first tier that `client.models.list()` offers:
+  1. a Settings override, if set;
+  2. **`gemini-4-carbon`**, or any newer Gemini 4+ carbon model (for example `gemini-4.5-carbon`);
+  3. **`gemini-4-neon`** (Gemini 4+);
+  4. **`gemini-4-hydrogen`** or the newest `gemini-*-pro`, whichever has the higher version;
+  5. the fallback `gemini-2.5-pro`.
+
+  `gemini-3.1-pro-preview` is therefore never chosen while a carbon or neon model is available.
   - Only models that support `generateContent` are considered.
-  - Names must match `gemini-<version>-pro[-suffix]`. Variants for TTS, image, embedding, audio, live, computer-use and `customtools` are excluded.
-  - Models are sorted by version number. For the same version, stable beats preview, and a newer date suffix wins.
+  - Names must match `gemini-<version>-<carbon|neon|hydrogen|pro>[-suffix]`. Carbon, neon and hydrogen count only from version 4. Variants for TTS, image, embedding, audio, live, computer-use and `customtools` are excluded.
+  - Within a tier, the higher version wins. For the same version, stable beats preview, and a newer date suffix wins.
+- **Thinking:** carbon models run with `thinking_config=ThinkingConfig(thinking_level="high")`, both for the weekly analysis and for code generation. The report records this as `"thinking_level": "high"`. Other models use their defaults.
 - **Grounding:** `GenerateContentConfig(tools=[Tool(google_search=GoogleSearch())])`. The prompt tells Gemini to check reviews, benchmarks and releases from the **past 30 days**. It also tells it to prefer **free, local-first** tools for this Windows stack (Python, PowerShell, Chrome extensions, Excel/Google Sheets, Power Automate Desktop/Copilot Studio, AutoHotkey, local LLMs) before paid SaaS.
 - **Cross-week filter:** a workflow is kept only if it appears in both weeks, or at least 3 times in total.
 - **Report** `data/reports/report_<ISO_WEEK>.json`:
   ```json
   {
-    "iso_week": "2026-W51", "generated_at": "…", "model": "gemini-…-pro…", "summary": "…",
+    "iso_week": "2026-W51", "generated_at": "…", "model": "gemini-4-carbon", "thinking_level": "high", "summary": "…",
     "workflows": [{
       "priority_rank": 1,
       "workflow_name": "LinkedIn job → Google Sheets tracker",
@@ -210,10 +218,10 @@ due = now >= monday_8am and state["last_weekly_analysis_week"] != "<ISO_YEAR>-W<
   - KPI cards: **14-Day Logged Hours** (gaps between events, each capped at 5 minutes), **Active Apps Tracked**, **Recurring Workflows Found** and **Est. Weekly Time Reclaimable**.
   - A filterable recommendations table (**All**, **Full Automation**, **Half Automation**).
   - A detail panel that shows the observed chain, the reason for Full or Half automation, tool review insights with source links, and the implementation summary.
-  - **Generate Ready-to-Run Code** asks the report's Gemini Pro model for a complete Python, PowerShell or Chrome-extension starter script. The dialog has **Copy to Clipboard** and **Save Script to Disk** (default folder `data/scripts/`).
+  - **Generate Ready-to-Run Code** asks the report's model (with high thinking on carbon) for a complete Python, PowerShell or Chrome-extension starter script. The dialog has **Copy to Clipboard** and **Save Script to Disk** (default folder `data/scripts/`).
 - **Settings tab**
   - `GEMINI_API_KEY`, saved to `.env`.
-  - The auto-selected model (with **Detect newest model**) and an optional override.
+  - The auto-selected model (with **Detect best model**) and an optional override.
   - A `blacklist.json` editor.
   - Tracked folders, saved to `data/config.json`. Restart the daemon to apply them.
 
@@ -234,7 +242,7 @@ Run in dev mode:
 .\.venv\Scripts\pythonw.exe src\daemon.py          # tray daemon (pythonw = no console)
 .\.venv\Scripts\python.exe src\dashboard.py         # dashboard
 .\.venv\Scripts\python.exe src\analyzer.py --dry-run      # print the 14-day digest, no API call
-.\.venv\Scripts\python.exe src\analyzer.py --list-models  # print the auto-selected Gemini Pro model
+.\.venv\Scripts\python.exe src\analyzer.py --list-models  # print the auto-selected Gemini model
 .\.venv\Scripts\python.exe src\analyzer.py                # full analysis from the CLI
 ```
 
@@ -288,7 +296,7 @@ Test coverage:
 | `test_db.py` | insert/fetch; password-control, password-manager and sensitive-domain redaction; inline patterns (card, SSN, RRN, API keys, JWT, Bearer, `password=`); URL query scrubbing; **14-day purge**; VACUUM schedule; KPI stats |
 | `test_compressor.py` | duplicate collapsing, sessionizing, week tagging, URL id normalization, cross-week digest on mock data, token budget |
 | `test_local_server.py` | real HTTP against `127.0.0.1`: batch ingest, redaction via the endpoint, web-origin rejection, required header, DNS-rebinding Host check, bad JSON or type, pause handling, size limit, loopback-only bind |
-| `test_analyzer.py` | Monday 08:00 trigger (including Wednesday first boot and ISO-year rollover), state recording, model ranking and fallback, JSON extraction and normalization, end-to-end analysis with a mocked Gemini client (grounding tool, report file, sources), codegen parsing, game guard pause/resume, default blacklist |
+| `test_analyzer.py` | Monday 08:00 trigger (including Wednesday first boot and ISO-year rollover), state recording, model priority (carbon > neon > hydrogen/newest pro, fallback), high thinking on carbon for analysis and codegen, JSON extraction and normalization, end-to-end analysis with a mocked Gemini client (grounding tool, report file, sources), codegen parsing, game guard pause/resume, default blacklist (Vanguard's `vgtray.exe` does not pause logging) |
 
 The tests never touch the real `data/` folder, because each test gets its own `FLOWMINER_HOME`, and they never call the real Gemini API.
 
@@ -296,7 +304,7 @@ The tests never touch the real `data/` folder, because each test gets its own `F
 
 | Symptom | Fix |
 |---|---|
-| Nothing is logged and the tray icon is grey | A blacklisted process is running (often `vgtray.exe`, see the game guard section above), or logging was paused manually. Check the first tray menu line and `data/daemon.log`. |
+| Nothing is logged and the tray icon is grey | A blacklisted process is running (see the game guard section above), or logging was paused manually. Check the first tray menu line and `data/daemon.log`. |
 | Chrome events are missing | Make sure the daemon is running and `http://127.0.0.1:18923/health` responds, the extension is loaded, and nothing else uses port 18923 (`Get-NetTCPConnection -LocalPort 18923`). |
 | "GEMINI_API_KEY is not set" | Go to Dashboard → Settings → Gemini API key → Save. The key is stored in `.env`. |
 | Wrong or unavailable model | Set an override in Settings, for example `gemini-2.5-pro`. |
