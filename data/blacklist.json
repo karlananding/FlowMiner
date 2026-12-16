@@ -1,0 +1,8 @@
+{
+  "processes": [
+    "League of Legends.exe",
+    "LeagueClient.exe",
+    "VALORANT-Win64-Shipping.exe",
+    "vgtray.exe"
+  ]
+}
