@@ -188,6 +188,28 @@ def test_codegen_parses_code_block():
     assert gen.language == "python" and gen.filename == "job_tracker.py" and "print('hi')" in gen.code
 
 
+def test_codegen_repairs_python_syntax_error():
+    bad = '```python\n# file: inv.py\n"""Save to C:\\Users\\me\\x"""\nprint(1)\n```'
+    good = '```python\n# file: inv.py\n"""Save to C:/Users/me/x"""\nprint(1)\n```'
+    replies = iter([bad, good])
+    calls = []
+
+    def gen(model, contents, config=None):
+        calls.append(contents)
+        return SimpleNamespace(text=next(replies))
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=gen))
+    g = codegen.generate_code({"workflow_name": "Invoices"}, model="gemini-4-neon", client=client)
+    assert g.syntax_ok is True and g.repaired is True and "C:/Users" in g.code
+    assert "SyntaxError" in calls[1]
+
+
+def test_codegen_keeps_inner_fences():
+    text = '```python\n# file: a.py\nDOC = """\n```json\n{}\n```\n"""\nprint(DOC)\n```'
+    lang, name, code = codegen.parse_code_response(text)
+    assert "print(DOC)" in code and codegen.python_syntax_error(code) is None
+
+
 def test_codegen_filename_fallback():
     lang, name, code = codegen.parse_code_response("```powershell\nGet-Date\n```", "Invoice Filing!")
     assert lang == "powershell" and name == "invoice_filing.ps1"

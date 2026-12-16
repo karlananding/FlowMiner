@@ -1,17 +1,20 @@
 """Loopback-only ingestion server for the Chrome extension.
 
 Bound strictly to 127.0.0.1:18923 (never 0.0.0.0), so Windows Firewall never
-prompts and nothing outside this PC can reach it. Defences against web pages
-abusing the endpoint from inside the browser:
+prompts and nothing outside this PC can reach it. Defences:
 
-* only ``chrome-extension://`` origins (or no Origin) are accepted;
-* the ``X-FlowMiner`` header is required, which forces a CORS pre-flight that
-  is only answered for extension origins;
+* every GET/POST must carry ``X-FlowMiner-Token`` equal to the random secret in
+  ``data/auth_token.txt`` (``secrets.token_hex(32)``, compared in constant
+  time); anything else gets 403. This stops local malware or scripts from
+  injecting poisoned events (prompt injection) into the activity log;
+* only ``chrome-extension://`` origins (or no Origin) are accepted; the custom
+  header forces a CORS pre-flight that is only answered for extension origins;
 * the Host header must be the loopback address (blocks DNS rebinding);
 * bodies are capped at 256 KB and must be JSON.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import threading
@@ -24,6 +27,7 @@ import appconfig
 log = logging.getLogger("flowminer.http")
 
 MAX_BODY = 256 * 1024
+TOKEN_HEADER = "X-FlowMiner-Token"
 ALLOWED_TYPES = {
     "CHROME_TAB_ACTIVATED", "CHROME_NAVIGATE", "CHROME_CLICK", "CHROME_COPY", "CHROME_FORM_SUBMIT",
 }
@@ -78,6 +82,21 @@ class _Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").lower()
         return host in {f"127.0.0.1:{self.app.port}", f"localhost:{self.app.port}"}
 
+    def _token_ok(self) -> bool:
+        supplied = self.headers.get(TOKEN_HEADER) or ""
+        return bool(self.app.token) and hmac.compare_digest(supplied.encode(), self.app.token.encode())
+
+    def _authorized(self) -> bool:
+        """Host, Origin and token checks; sends 403 and returns False on failure."""
+        if not (self._host_ok() and self._origin_ok()):
+            self._send(403, {"error": "forbidden"})
+            return False
+        if not self._token_ok():
+            log.warning("Rejected request without a valid %s from %s", TOKEN_HEADER, self.client_address[0])
+            self._send(403, {"error": "invalid or missing token"})
+            return False
+        return True
+
     def _send(self, code: int, body: dict | None = None) -> None:
         data = json.dumps(body or {}).encode()
         self.send_response(code)
@@ -85,7 +104,7 @@ class _Handler(BaseHTTPRequestHandler):
         if origin and origin.startswith("chrome-extension://"):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-FlowMiner")
+            self.send_header("Access-Control-Allow-Headers", f"Content-Type, {TOKEN_HEADER}")
             self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -98,19 +117,17 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(204)
 
     def do_GET(self):  # noqa: N802
-        if not self._host_ok() or not self._origin_ok():
-            return self._send(403, {"error": "forbidden"})
+        if not self._authorized():
+            return
         if self.path.rstrip("/") in ("/health", ""):
             return self._send(200, {"ok": True, "app": appconfig.APP_NAME, "paused": self.app.is_paused()})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
-        if not self._host_ok() or not self._origin_ok():
-            return self._send(403, {"error": "forbidden"})
+        if not self._authorized():
+            return
         if self.path.rstrip("/") != "/event":
             return self._send(404, {"error": "not found"})
-        if self.headers.get("X-FlowMiner") is None:
-            return self._send(403, {"error": "missing X-FlowMiner header"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -134,10 +151,13 @@ class _Handler(BaseHTTPRequestHandler):
 class IngestServer:
     """Runs the HTTP server on a daemon thread."""
 
-    def __init__(self, sink: Callable[[dict], None], is_paused: Callable[[], bool],
+    def __init__(self, sink: Callable[[dict], None], is_paused: Callable[[], bool], token: str,
                  host: str = appconfig.HTTP_HOST, port: int = appconfig.HTTP_PORT):
         if host not in ("127.0.0.1", "localhost"):
             raise ValueError("FlowMiner only binds to the loopback interface")
+        if not token or len(token) < 32:
+            raise ValueError("A strong auth token is required")
+        self.token = token
         self.sink = sink
         self.is_paused = is_paused
         self.host, self.port = host, port

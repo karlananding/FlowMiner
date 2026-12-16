@@ -2,6 +2,16 @@
 // Sends tab activations, navigations and content-script events to the local
 // FlowMiner daemon. Only ever talks to http://127.0.0.1:18923. If the daemon
 // is not running, events are dropped silently (no popups, no retries storm).
+//
+// Auth: every request carries X-FlowMiner-Token. The token lives in config.js,
+// which the daemon writes from data/auth_token.txt on startup (git-ignored).
+
+try {
+  importScripts("config.js");
+} catch (_e) {
+  // config.js missing: start the FlowMiner daemon once, then reload the extension.
+}
+const TOKEN = self.FLOWMINER_TOKEN || "";
 
 const ENDPOINT = "http://127.0.0.1:18923/event";
 const FLUSH_MS = 1500;
@@ -27,10 +37,11 @@ async function flush() {
   if (!queue.length) return;
   const batch = queue;
   queue = [];
+  if (!TOKEN) return; // not configured yet: never send unauthenticated
   try {
     await fetch(ENDPOINT, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-FlowMiner": "1" },
+      headers: { "Content-Type": "application/json", "X-FlowMiner-Token": TOKEN },
       body: JSON.stringify({ events: batch }),
     });
   } catch (_e) {

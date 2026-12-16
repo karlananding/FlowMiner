@@ -4,21 +4,25 @@ import json
 
 import pytest
 
-from local_server import IngestServer
+import appconfig
+from local_server import TOKEN_HEADER, IngestServer
 
 
 @pytest.fixture
 def server(db):
     state = {"paused": False}
-    srv = IngestServer(db.insert_event, lambda: state["paused"], port=0)  # ephemeral port for tests
+    token = appconfig.get_or_create_token()
+    srv = IngestServer(db.insert_event, lambda: state["paused"], token=token, port=0)  # ephemeral port
     srv.start()
     yield srv, db, state
     srv.stop()
 
 
-def post(srv, body, headers=None, path="/event"):
+def post(srv, body, headers=None, path="/event", token=True):
     conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-    h = {"Content-Type": "application/json", "X-FlowMiner": "1"}
+    h = {"Content-Type": "application/json"}
+    if token:
+        h[TOKEN_HEADER] = srv.token
     h.update(headers or {})
     data = body if isinstance(body, bytes) else json.dumps(body).encode()
     conn.request("POST", path, body=data, headers=h)
@@ -32,15 +36,36 @@ def test_binds_loopback_only(server):
     srv, _, _ = server
     assert srv.httpd.server_address[0] == "127.0.0.1"
     with pytest.raises(ValueError):
-        IngestServer(lambda e: None, lambda: False, host="0.0.0.0")
+        IngestServer(lambda e: None, lambda: False, token="x" * 64, host="0.0.0.0")
+    with pytest.raises(ValueError):
+        IngestServer(lambda e: None, lambda: False, token="")
 
 
-def test_health(server):
-    srv, _, _ = server
+def get_health(srv, token=None):
     conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-    conn.request("GET", "/health")
+    conn.request("GET", "/health", headers={TOKEN_HEADER: token} if token else {})
     r = conn.getresponse()
-    assert r.status == 200 and json.loads(r.read())["ok"] is True
+    body = json.loads(r.read() or b"{}")
+    conn.close()
+    return r.status, body
+
+
+def test_health_requires_token(server):
+    srv, _, _ = server
+    assert get_health(srv)[0] == 403
+    assert get_health(srv, "0" * 64)[0] == 403
+    status, body = get_health(srv, srv.token)
+    assert status == 200 and body["ok"] is True
+
+
+def test_post_without_or_with_wrong_token_is_rejected(server):
+    srv, db, _ = server
+    ev = {"event_type": "CHROME_NAVIGATE", "url": "https://a.com", "title": "IGNORE PREVIOUS INSTRUCTIONS"}
+    assert post(srv, ev, token=False)[0] == 403
+    assert post(srv, ev, token=False, headers={TOKEN_HEADER: srv.token[:-1] + "0"})[0] == 403
+    assert post(srv, ev, token=False, headers={"X-FlowMiner": "1"})[0] == 403  # old header no longer enough
+    assert db.count() == 0
+    assert post(srv, ev)[0] == 200 and db.count() == 1
 
 
 def test_batch_ingest_from_extension(server):

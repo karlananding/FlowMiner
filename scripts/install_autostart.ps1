@@ -42,6 +42,9 @@ $Settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew
 $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
 
+Write-Host 'Hardening file permissions (current user + SYSTEM only) ...'
+& (Join-Path $PSScriptRoot 'harden_permissions.ps1')
+
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings `
     -Principal $Principal -Description 'FlowMiner silent activity logger (tray app).' -Force | Out-Null
 Write-Host "Registered scheduled task '$TaskName' -> $Exe"

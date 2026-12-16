@@ -72,6 +72,7 @@ class FlowMinerDaemon:
         self.guard = GameGuard(on_change=self._on_guard_change)
         self.collectors: list = []
         self.http: IngestServer | None = None
+        self.token = ""
         self.icon = None
         self._stop = threading.Event()
         self._last_tick = time.time()
@@ -118,7 +119,7 @@ class FlowMinerDaemon:
                 c.start()
             except Exception:
                 log.exception("collector %s failed to start", type(c).__name__)
-        self.http = IngestServer(self.sink, self.is_paused)
+        self.http = IngestServer(self.sink, self.is_paused, token=self.token)
         try:
             self.http.start()
         except OSError:
@@ -206,6 +207,16 @@ class FlowMinerDaemon:
     def start(self) -> None:
         log.info("FlowMiner daemon starting (data: %s)", appconfig.data_dir())
         appconfig.load_blacklist()  # create default file if missing
+        self.token = appconfig.get_or_create_token()
+        cfg_js = appconfig.write_extension_config(self.token)
+        log.info("Local auth token ready%s", f"; mirrored to {cfg_js}" if cfg_js else
+                 " (chrome_extension folder not found - copy data/auth_token.txt into config.js manually)")
+        try:
+            import hardening
+
+            hardening.harden_all()
+        except Exception:
+            log.exception("permission hardening failed")
         self._last_maintenance = time.time()
         log.info("Startup retention maintenance: %s", self.db.maintenance())
         self.guard.start()

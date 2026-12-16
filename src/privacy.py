@@ -58,13 +58,13 @@ SENSITIVE_QUERY_KEYS = re.compile(
 _PATTERNS: list[re.Pattern] = [
     # PEM private keys
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-    # JWT
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    # JWT / JWS (header.payload[.signature])
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?"),
     # Provider keys
     re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"),        # OpenAI / Anthropic
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),                       # Google
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"),     # GitHub
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),                    # AWS
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),                 # Slack
     re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),  # Stripe
@@ -184,6 +184,14 @@ def is_password_manager(app_name: str | None, window_title: str | None = None) -
     return any(pm in hay for pm in PASSWORD_MANAGERS)
 
 
+SECRET_WINDOW_RE = re.compile(r"\.env\b|credential|secret|keychain", re.I)
+
+
+def is_secret_window(window_title: str | None) -> bool:
+    """Windows that show secret stores: .env files, credentials, secrets, keychains."""
+    return bool(window_title) and bool(SECRET_WINDOW_RE.search(window_title))
+
+
 def is_password_control(event: dict) -> bool:
     if event.get("is_password"):
         return True
@@ -204,6 +212,8 @@ def sanitize_event(event: dict) -> dict:
         reason = "password_control"
     elif is_password_manager(ev.get("app_name"), ev.get("window_title")):
         reason = "password_manager"
+    elif is_secret_window(ev.get("window_title")):
+        reason = "secret_window"
     elif is_sensitive_url(ev.get("url")):
         reason = "sensitive_domain"
 
